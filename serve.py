@@ -26,7 +26,7 @@ from urllib.parse import quote
 PORT = int(os.environ.get("PORT", "8888"))
 STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 GARMIN_DB = os.environ.get("GARMIN_DB") or os.path.expanduser("~/HealthData/DBs/garmin.db")
-SYNC_DIR = os.environ.get("GARMIN_SYNC_DIR") or os.path.expanduser("~/garmin-sync")
+SYNC_DIR = os.environ.get("GARMIN_SYNC_DIR") or os.path.expanduser("~/repos/garmin-sync")
 PERSONAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "personal.json")
 MASTER_DIR = os.path.join(SYNC_DIR, "data", "master")
 LOGS_DIR = os.path.join(STATIC_DIR, "logs")
@@ -365,7 +365,7 @@ def api_hr_recovery():
 
 def api_lactate_threshold():
     """Lactate-threshold trend from the nightly Garmin snapshot
-    (~/garmin-sync/data/master/lactate_threshold.json — one entry per sync day).
+    (~/repos/garmin-sync/data/master/lactate_threshold.json — one entry per sync day).
 
     Garmin stores LT speed as metres-per-second ÷ 10 (e.g. 0.30278 → 3.028 m/s,
     which is 10.9 km/h → 8:52/mi); multiply by 10, then 26.8224 / (m/s) gives
@@ -667,7 +667,7 @@ HEALTH_FILE_SOURCES = (
     ("hr-recovery", 30, api_hr_recovery, "date"),
     ("lactate-threshold", 3, api_lactate_threshold, "date"),
 )
-# Written by ~/garmin-sync/run_pipeline.sh at the end of each run:
+# Written by ~/repos/garmin-sync/run_pipeline.sh at the end of each run:
 #   {"started": ISO, "finished": ISO, "ok": bool, "steps": [{"name","rc","seconds"}]}
 PIPELINE_STATUS = os.path.join(SYNC_DIR, "data", "pipeline_status.json")
 PIPELINE_MAX_AGE_H = 36  # nightly run + half a day of slack

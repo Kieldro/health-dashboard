@@ -11,8 +11,8 @@ Personal health metrics dashboard (site URL and personal values: git-ignored `CL
 
 ## Data Pipeline
 Source-of-truth is SQLite at `~/HealthData/DBs/garmin.db`, populated daily at
-**12:00 CDT** by ONE cron line running `~/garmin-sync/run_pipeline.sh` — a
-locked (`flock ~/garmin-sync/.pipeline.lock`), sequential run of these steps
+**12:00 CDT** by ONE cron line running `~/repos/garmin-sync/run_pipeline.sh` — a
+locked (`flock ~/repos/garmin-sync/.pipeline.lock`), sequential run of these steps
 (a failed step is recorded and alerted, not fatal; ~17 min, mostly garmindb):
 1. `garmindb` — Garmin Connect (sleep, RHR, HRV, VO2, runs, weight, activity FIT records); `--latest`
 2. `renpho_sync` — Renpho scale → `weight` (upsert; a scale reading beats Garmin's profile weight), `body_fat` (INSERT OR IGNORE)
@@ -34,7 +34,7 @@ ntfy/desktop alert when the status CHANGES (stale, recovered, unreachable).
 Each run writes `data/pipeline_status.json`, which `/api/health` reads.
 
 Some derived data (HR streams, HR-recovery JSON) also lives in
-`~/garmin-sync/data/master/`. The dashboard never writes; it only reads
+`~/repos/garmin-sync/data/master/`. The dashboard never writes; it only reads
 (garmin.db is opened `mode=ro`).
 
 ## API endpoints (served by `serve.py`)
@@ -120,13 +120,13 @@ served live. After editing `serve.py`, restart the service.
 - Sleep: 0-minute nights (watch not worn) skipped; stage stack = deep + REM + light ≈ total sleep
 
 ## Gotchas
-- `garmin.db` is the only writable state — backed up as the pipeline's last step (newest 14 kept, plus a copy on the second disk). Any manual script that writes it must hold `flock ~/garmin-sync/.pipeline.lock`.
-- All exercise normalization happens in `~/garmin-sync/workout_sync.py` (substring matching, order-sensitive: more-specific patterns must come first). `machine row` / `plate loaded row` / `high row` are deliberately NOT folded into `row machine` — they are different machines; all of them predate 2026 except one week, so the YTD chart is unaffected.
+- `garmin.db` is the only writable state — backed up as the pipeline's last step (newest 14 kept, plus a copy on the second disk). Any manual script that writes it must hold `flock ~/repos/garmin-sync/.pipeline.lock`.
+- All exercise normalization happens in `~/repos/garmin-sync/workout_sync.py` (substring matching, order-sensitive: more-specific patterns must come first). `machine row` / `plate loaded row` / `high row` are deliberately NOT folded into `row machine` — they are different machines; all of them predate 2026 except one week, so the YTD chart is unaffected.
 - `training_days` in `workout_weeks` is only meaningful for weeks whose sheet tab has weekday headers (2026-01-31 on); the dashboard doesn't display it.
 - Hammer (zoom plugin) sets inline `touch-action: none` on every canvas, which blocked page scrolling on a phone; `styles.css` overrides it to `pan-y` in the grid (the one deliberate `!important`) and `pan.mode` in app.js drops to `'x'` for touch there.
 - Annotation animations are off globally (`Chart.defaults.plugins.annotation.animations = false`): a card resize mid-animation used to strand goal lines at the wrong pixel.
 - The CSP in `serve.py` must keep allowing `static.cloudflareinsights.com` / `cloudflareinsights.com`: Cloudflare's edge injects its analytics beacon for browsers only, so origin/curl tests never see it. Inline `<script>` blocks are allowed by hash computed from the served HTML.
-- A chart that stops updating is usually upstream: check `curl -s localhost:8888/api/health` and `~/garmin-sync/data/pipeline_status.json` first.
+- A chart that stops updating is usually upstream: check `curl -s localhost:8888/api/health` and `~/repos/garmin-sync/data/pipeline_status.json` first.
 - Static web root is the repo dir (source, `.git/`, `logs/`, the systemd unit all live here). `_is_private_path` allow-lists only `.html/.css/.js/.svg/.png/.ico/.webmanifest` and blocks dotfiles/`logs/`; **both GET and HEAD** enforce it (the inherited `do_HEAD` bypassed it before — see serve.py).
 - Reps cell supports drop-set notation like `"13,7,7"` → 3 mini-sets via `parse_reps()`.
 - HR-recovery is measured from **peak HR** within the interval (not end-of-effort). A fallback path snaps to the global peak HR if no speed-based interval captured post-effort data.
