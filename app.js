@@ -1681,6 +1681,39 @@ async function rebuildCharts(initial = false) {
     ], opts));
   })();
 
+  // 23. Nutrition — MyFitnessPal diary: calories (bars) + macros in grams (right axis).
+  // Only logged days have points, so unlogged stretches are gaps, not zeros.
+  (() => {
+    const rows = data.nutrition ?? [];
+    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'kcal' });
+    opts.scales.y1 = {
+      position: 'right',
+      beginAtZero: true,
+      grid: { drawOnChartArea: false },
+      title: { display: true, text: 'grams' },
+    };
+    opts.plugins.zoom.zoom.mode = 'x';
+    opts.plugins.zoom.pan.mode = 'x';
+    opts.plugins.tooltip.itemSort = (a, b) => a.datasetIndex - b.datasetIndex;
+    opts.plugins.legend.labels.sort = (a, b) => a.datasetIndex - b.datasetIndex;
+    const macro = (label, key, color) => ({
+      label, type: 'line', yAxisID: 'y1', order: -1,
+      data: rows.filter(d => d[key] != null).map(d => ({ x: d.date, y: d[key] })),
+      ...lineDefaults(color), pointRadius: 2, borderWidth: 1.5,
+      tension: 0,  // a smoothed line overshoots across the long unlogged gaps
+    });
+    pending.push(createChart('nutritionChart', 'bar', [
+      {
+        label: 'Calories',
+        data: rows.map(d => ({ x: d.date, y: d.calories })),
+        backgroundColor: COLORS.blueBar, borderColor: COLORS.blue, borderWidth: 1, borderRadius: 2,
+      },
+      macro('Protein', 'protein', COLORS.green),
+      macro('Carbs', 'carbs', COLORS.yellow),
+      macro('Fat', 'fat', COLORS.orange),
+    ], opts));
+  })();
+
   // Populate all charts simultaneously so animations start in sync
   const populate = () => {
     try {
@@ -1854,6 +1887,8 @@ function applyChartMetadata(data) {
   if (stressLast) setChartMeta('stressChart', `${stressLast.stress} avg`, stressLast.date);
   const bbLast = data.bodyBattery?.findLast(d => d.low != null && d.high != null);
   if (bbLast) setChartMeta('bodyBatteryChart', `${bbLast.low}–${bbLast.high}`, bbLast.date);
+  const food = data.nutrition?.findLast(d => d.calories != null);
+  if (food) setChartMeta('nutritionChart', `${Math.round(food.calories).toLocaleString()} kcal · ${Math.round(food.protein ?? 0)} g protein`, food.date);
 }
 
 /** Inline-SVG sparkline of [{x: 'YYYY-MM-DD', y}] across the header's range.

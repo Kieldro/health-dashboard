@@ -470,6 +470,14 @@ def api_body_battery():
         "WHERE bb_max IS NOT NULL ORDER BY day")
 
 
+def api_nutrition():
+    # MyFitnessPal diary totals (~/repos/garmin-sync/mfp_sync.py); only days with
+    # diary entries have a row.
+    return query_db(GARMIN_DB,
+        "SELECT day as date, calories, protein_g as protein, carbs_g as carbs, "
+        "fat_g as fat FROM nutrition_daily ORDER BY day")
+
+
 def _run(cmd, timeout=5):
     """stdout of a short helper command; '' if it fails, hangs or isn't installed."""
     try:
@@ -640,8 +648,8 @@ def api_cron():
 #   vo2max                 only updates on qualifying runs: p95 9, max 14 → 21 d
 #   lifts                  one row per training week, dated at the week's
 #                          start: 7 d typical, 14 d after a skipped week → 14 d
-# Manually entered sources (DEXA scans, tape measurements) have no cadence to
-# hold them to and are not checked.
+# Manually entered sources (DEXA scans, tape measurements, the MyFitnessPal food
+# diary) have no cadence to hold them to and are not checked.
 HEALTH_DB_SOURCES = (
     ("weight", 7, "SELECT MAX(day) FROM weight WHERE weight IS NOT NULL"),
     ("bodyfat", 7, "SELECT MAX(day) FROM body_fat WHERE bodyfat IS NOT NULL"),
@@ -793,6 +801,7 @@ API_ROUTES = {
     "/api/steps": api_steps,
     "/api/stress": api_stress,
     "/api/body-battery": api_body_battery,
+    "/api/nutrition": api_nutrition,
     "/api/health": api_health,
     "/api/version": api_version,
     "/api/routes": api_routes,

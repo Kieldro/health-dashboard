@@ -20,11 +20,11 @@ export async function loadAllData() {
     '/api/workout-volume', '/api/lift-progression', '/api/workout-sets',
     '/api/hr-recovery', '/api/zone-minutes',
     '/api/sleep', '/api/steps', '/api/stress', '/api/body-battery',
-    '/api/lactate-threshold',
+    '/api/lactate-threshold', '/api/nutrition',
   ];
   const results = await Promise.allSettled(endpoints.map(fetchJSON));
   const failed = [];
-  const [weight, bodyfat, dexa, measurements, rhr, hrv, activities, vo2max, workoutVolume, liftProgression, workoutSets, hrRecovery, zoneMinutes, sleep, steps, stress, bodyBattery, lactateThreshold] = results.map((r, i) => {
+  const [weight, bodyfat, dexa, measurements, rhr, hrv, activities, vo2max, workoutVolume, liftProgression, workoutSets, hrRecovery, zoneMinutes, sleep, steps, stress, bodyBattery, lactateThreshold, nutrition] = results.map((r, i) => {
     if (r.status === 'fulfilled') {
       lastGood.set(endpoints[i], r.value);
       return r.value;
@@ -57,6 +57,7 @@ export async function loadAllData() {
     stress,
     bodyBattery,
     lactateThreshold,  // [{date, lthr, pace, ftp}] — chart-ready from serve.py
+    nutrition,         // [{date, calories, protein, carbs, fat}] — MyFitnessPal diary days only
   };
 }
 

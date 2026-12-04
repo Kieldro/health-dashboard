@@ -19,11 +19,12 @@ locked (`flock ~/repos/garmin-sync/.pipeline.lock`), sequential run of these ste
 3. `sync_v2` — Garmin daily stats → JSON masters in `data/master/`
 4. `merge_daily` — stitches `unified_daily.json`; upserts today/yesterday's `sleep`/`resting_hr`/`daily_summary` from the JSON masters (garmindb never fetches the current day)
 5. `workout_sync` — lifting logs from two Google Sheets → `workout_*`
-6. `strava_sync` — Strava activities + HR streams (Strava deactivated the API app 2026-07-01: logs one `STRAVA INACTIVE:` line, exits 0)
-7. `strava_merge` — merges into `running_activities`
-8. `garmin_streams` — per-second HR streams from Garmin FIT records for runs with no Strava stream (`strava_streams/garmin-<id>.json`; Strava's copy wins if both exist)
-9. `hr_recovery` — 60s HR drop from peak per run
-10. `backup` — `backup_garmin_db.sh`: newest 14 garmin.db snapshots + 7 `data/master` tarballs, copied to `the second disk`
+6. `mfp_sync` — MyFitnessPal food diary → `nutrition_daily` (calories + protein/carbs/fat/sugar/sodium per logged day; re-reads the last 14 days). No public API: reads the web diary with python-myfitnesspal in its own `venv-mfp`, logged in with Chrome's MFP cookies (cached in `data/.mfp_cookies.json`). Logged out → `MFP LOGGED OUT:` and the step fails; fix by logging in to myfitnesspal.com in Chrome
+7. `strava_sync` — Strava activities + HR streams (Strava deactivated the API app 2026-07-01: logs one `STRAVA INACTIVE:` line, exits 0)
+8. `strava_merge` — merges into `running_activities`
+9. `garmin_streams` — per-second HR streams from Garmin FIT records for runs with no Strava stream (`strava_streams/garmin-<id>.json`; Strava's copy wins if both exist)
+10. `hr_recovery` — 60s HR drop from peak per run
+11. `backup` — `backup_garmin_db.sh`: newest 14 garmin.db snapshots + 7 `data/master` tarballs, copied to `the second disk`
 
 Also: `garmin-sync.timer` runs `sync_v2` then `merge_daily` at 23:00 and 00:00
 (same lock; unit in `~/.config/systemd/user/garmin-sync.service`, not in a repo)
@@ -67,6 +68,7 @@ carries a CSP + `nosniff`/`X-Frame-Options`/`Referrer-Policy`.
 | `/api/steps` | `daily_summary` | `{date, steps, step_goal}` |
 | `/api/stress` | `daily_summary` | `{date, stress}` (daily avg; Garmin's `-1` no-data value dropped) |
 | `/api/body-battery` | `daily_summary` | `{date, high, low}` |
+| `/api/nutrition` | `nutrition_daily` | `{date, calories, protein, carbs, fat}` (MyFitnessPal; logged days only, not health-checked) |
 | `/api/health` | DB + JSON + `pipeline_status.json` | `{status, checked_at, stale[], sources[{name, latest, age_days, max_age_days, ok}], pipeline}` — **200 fresh / 503 stale**; thresholds in `HEALTH_*_SOURCES` |
 | `/api/version` | `git log` | `{sha, date}` (cached by `.git/logs/HEAD` mtime) |
 | `/api/routes` | `API_ROUTES` | `["/api/…", …]` — drives architecture.html live |
@@ -76,7 +78,7 @@ carries a CSP + `nosniff`/`X-Frame-Options`/`Referrer-Policy`.
 ## Frontend
 - `index.html` — six `#hash`-switched "pages": Overview (KPI landing) / Body / Sleep / Daily / Running / Lifts. Header has the GitHub and architecture links; the page nav + range presets (1M/3M/6M/YTD/1Y/All) sit in a sticky `.toolbar` below it that stays pinned while scrolling (switching page from it scrolls back to the top).
 - `data.js` — fires `Promise.allSettled` of all `/api/*` fetches, returns a `data` object; a failed endpoint keeps its last good response (or `[]` on first load). Computes derived series (7-day MA weight, Navy BF%, weekly mileage incl. zero weeks, sleep-stage hours, etc.).
-- `app.js` — creates 28 Chart.js charts. `rebuildCharts()` is idempotent and re-callable (used for the 6h auto-refresh, skipped while the tab is hidden) so DOM state is preserved; a refresh where fetches failed keeps the charts and retries on the next tab visit. Every card has a freshness chip (red when stale; lift cards show "N of M lifts active"). Legend items toggle series: click hides/shows, double-click shows only that one (again: all); remembered per chart in localStorage (`legendHidden`). A dataset's `group` (default: its label) ties companions to its legend item — a lift's set dots, trendline and PR star (`annosForGroup`) hide with its line. Lift charts' y-axis fits the visible working-set lines only (`WorkingSetFit`); warm-up dots and trendlines outside that range are cut off. Wheel zoom needs Ctrl in the grid (plain wheel zooms only the expanded view). Touch: in the grid a vertical swipe on a chart scrolls the page and a horizontal one pans x; the expanded view pans both axes. X-axis labels are short and never rotated (`xScale`: "Feb", "Feb 14"; the year rides on January / the first tick); tooltip titles are `Tue, Nov 3, 2026`. All date math is local-calendar-day.
+- `app.js` — creates 29 Chart.js charts. `rebuildCharts()` is idempotent and re-callable (used for the 6h auto-refresh, skipped while the tab is hidden) so DOM state is preserved; a refresh where fetches failed keeps the charts and retries on the next tab visit. Every card has a freshness chip (red when stale; lift cards show "N of M lifts active"). Legend items toggle series: click hides/shows, double-click shows only that one (again: all); remembered per chart in localStorage (`legendHidden`). A dataset's `group` (default: its label) ties companions to its legend item — a lift's set dots, trendline and PR star (`annosForGroup`) hide with its line. Lift charts' y-axis fits the visible working-set lines only (`WorkingSetFit`); warm-up dots and trendlines outside that range are cut off. Wheel zoom needs Ctrl in the grid (plain wheel zooms only the expanded view). Touch: in the grid a vertical swipe on a chart scrolls the page and a horizontal one pans x; the expanded view pans both axes. X-axis labels are short and never rotated (`xScale`: "Feb", "Feb 14"; the year rides on January / the first tick); tooltip titles are `Tue, Nov 3, 2026`. All date math is local-calendar-day.
 - `styles.css` — dark theme, CSS grid layout, skeleton-pulse loading state. Each canvas sits in a fixed-height `.chart-box` (don't size canvases with `!important` — that drew charts squashed).
 - `architecture.html` — self-contained architecture diagram (also served at `/architecture.html`).
 
@@ -84,7 +86,7 @@ carries a CSP + `nosniff`/`X-Frame-Options`/`Referrer-Policy`.
 **Overview page**: KPI cards (latest value + goal gap + sparkline) — Weight · Body Fat · RHR · HRV · VO2 · Lactate Threshold · Last Run · This Week · Sleep Score · Steps. Each card is a link that opens its chart expanded (`#chart/<canvasId>`; ✕/Esc/Back return to Overview). The sparkline spans the header's range and redraws with the presets; RHR/HRV/Sleep Score/Steps draw their 7-day average, the headline number stays the latest reading. A card whose value is over 7 days old gets the charts' amber/red "N ago" chip (`staleClass`); Steps shows the last *finished* day, not today's partial count.
 **Body page** (6): Weight Trend · Body Fat % (Renpho + Navy + DEXA) · Body Measurements · Limb Measurements · Resting HR · HRV
 **Sleep page** (2): Sleep Duration & Stages (deep/REM/light stacked, 7h goal) · Sleep Score (+30d MA)
-**Daily page** (3): Daily Steps (vs adaptive goal) · Stress (+30d MA) · Body Battery (daily low→high range)
+**Daily page** (4): Daily Steps (vs adaptive goal) · Stress (+30d MA) · Body Battery (daily low→high range) · Nutrition (MyFitnessPal calories bars + protein/carbs/fat grams, right axis)
 **Running page** (9): Efficiency Factor · 5K HR + Pace · Long Run Distance · Weekly Mileage (+ VO2 Max line, right axis) · VO2 Max · HR Recovery · Weekly HR Zone Minutes · Training Log (bubble) · Lactate Threshold (LT HR + pace, dual-axis)
 **Lifts page** (8): Weekly Volume · Upper Body Machines · Upper Body DB · Lower Body — Legs · Lower Body — Hip/Core · Lower Body BB/DB · Bodyweight (Pull-ups/V-ups/Push-ups/Calf/Gripper/Front Lever + Dead Hang) · Neck (dot size = weight). The roster per chart is one table, `LIFT_CHARTS` in app.js — add a lift there when the programme changes (old lifts stay as history). The first column must be the exercise name exactly as `workout_sync.py` normalizes it (`db row`, not `row db`) — a mismatch is silent: the series just draws empty.
 
