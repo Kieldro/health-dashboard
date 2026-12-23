@@ -102,10 +102,15 @@ function goalLineAnnotation(value, label, color = COLORS.yellow) {
       display: true,
       content: label,
       position: 'end',
-      backgroundColor: 'transparent',
+      backgroundColor: 'rgba(26,29,39,0.85)',  // --card-bg: legible over the data
+      padding: 2,
       color: color,
       font: { size: 10 },
-      yAdjust: -8,
+      // Above the line, or below it when the goal is the top of the axis.
+      yAdjust: ({ chart }) => {
+        const y = chart.scales?.y;
+        return y && chart.chartArea && y.getPixelForValue(value) < chart.chartArea.top + 16 ? 10 : -8;
+      },
     },
   };
 }
@@ -287,8 +292,19 @@ function updateRangeCaption() {
   const el = document.getElementById('rangeCaption');
   if (!el) return;
   el.textContent = currentMin
-    ? `Showing ${currentMin} → ${currentMax} (${currentRange})`
-    : `Showing all data (${currentRange})`;
+    ? `${fmtDay(currentMin)} – ${fmtDay(currentMax)}`
+    : 'All data';
+}
+
+/** One page-wide warning when the watch sync has stopped. Steps get a row every
+ *  synced day, so their newest date is the sync's; one missed day is normal lag. */
+function updateSyncNotice(data) {
+  const el = document.getElementById('syncNotice');
+  const last = latestRow(data.steps, 'steps')?.date;
+  if (!el || !last) return;
+  const days = daysAgo(last);
+  el.hidden = days < 2;
+  el.textContent = `Garmin data stops at ${fmtDay(last)} (${days} days ago)`;
 }
 
 function fmtPace(minPerMi) {
@@ -299,15 +315,20 @@ function fmtPace(minPerMi) {
   return `${m}:${String(s).padStart(2, '0')}/mi`;
 }
 
+/** Pace-axis tick: 10.5 → "10:30". */
+const paceTick = (minPerMi) => fmtPace(minPerMi).replace('/mi', '');
+
 /** Shared x-scale so every chart reads `currentMin`/`currentMax` from one place.
  *  `max` is pinned to today: left to auto-fit, an axis ends at its last point,
  *  so a series that stopped months ago looked current (and at 1M, with nothing
  *  in range, collapsed to a blank one-day axis). */
-function xScale(timeUnit = 'month') {
+function xScale() {
   return {
     type: 'time',
     time: {
-      unit: timeUnit,
+      // No fixed unit: Chart.js picks days / months / years from the visible span,
+      // so 1M and a zoomed-in chart keep usable labels (a fixed 'month' left one).
+      minUnit: 'day',
       // Rows are calendar days: the default title read "Nov 3, 2026, 12:00:00 a.m.".
       tooltipFormat: 'EEE, MMM d, yyyy',
     },
@@ -317,29 +338,37 @@ function xScale(timeUnit = 'month') {
     ticks: {
       color: TICK_COLOR,
       maxRotation: 0,
-      major: { enabled: timeUnit === 'month' },
-      // Short, never-rotated labels ("Feb", "Feb 14"): the default "Feb 2026" /
-      // "Feb 14, 2026" rotated 45° on a phone (and on every weekly chart) and
-      // ate ~50px of plot height. The year is carried by January (a major
-      // tick, so auto-skip keeps it) and by the first tick; a week axis that
-      // spans a year boundary carries it on every tick.
+      major: { enabled: true },
+      // Short, never-rotated labels ("Feb", "Feb 14"): the default "Feb 2026"
+      // rotated 45° on a phone and ate ~50px of plot height. The year is carried
+      // by January (a major tick, so auto-skip keeps it) and by the first tick.
       // (A time scale hands the callback the timestamp, not the label.)
       callback: (ms, i, ticks) => {
         const d = new Date(ms);
-        const yy = ` ’${String(d.getFullYear()).slice(2)}`;
-        if (timeUnit === 'week') {
-          const multiYear = new Date(ticks[0].value).getFullYear() !== new Date(ticks.at(-1).value).getFullYear();
-          return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + (i === 0 || multiYear ? yy : '');
-        }
+        const yy = i === 0 ? ` ’${String(d.getFullYear()).slice(2)}` : '';
+        const daily = ticks.length < 2 || ticks[1].value - ticks[0].value < 27 * 86400000;
+        if (daily) return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + yy;
         if (d.getMonth() === 0) return String(d.getFullYear());
-        return d.toLocaleDateString('en-US', { month: 'short' }) + (i === 0 ? yy : '');
+        return d.toLocaleDateString('en-US', { month: 'short' }) + yy;
       },
     },
   };
 }
 
+/** Show the card's "Reset zoom" button only while its chart is zoomed or panned. */
+function markZoomed(chart) {
+  chart.canvas?.closest('.chart-card')?.classList.toggle('zoomed', chart.isZoomedOrPanned());
+}
+
+/** Default legend items, minus the dash pattern: around a 12px swatch a dashed
+ *  border reads as a torn edge. */
+function legendLabels(chart) {
+  return Chart.defaults.plugins.legend.labels.generateLabels(chart)
+    .map(item => ({ ...item, lineDash: [] }));
+}
+
 /** Shared defaults for all charts */
-function baseOptions({ timeUnit = 'month', showLegend = false, yLabel = '' } = {}) {
+function baseOptions({ showLegend = false, yLabel = '' } = {}) {
   return {
     responsive: true,
     maintainAspectRatio: false,
@@ -348,7 +377,7 @@ function baseOptions({ timeUnit = 'month', showLegend = false, yLabel = '' } = {
       title: { display: false },
       legend: {
         display: showLegend,
-        labels: { color: TICK_COLOR, boxWidth: 12 },
+        labels: { color: TICK_COLOR, boxWidth: 12, generateLabels: legendLabels },
         onClick: legendClick,
         onHover: (e) => { e.native.target.style.cursor = 'pointer'; },
         onLeave: (e) => { e.native.target.style.cursor = ''; },
@@ -371,6 +400,7 @@ function baseOptions({ timeUnit = 'month', showLegend = false, yLabel = '' } = {
           // rejects the zoom before the plugin calls preventDefault. Checked
           // per event rather than via wheel.modifierKey so it follows the card
           // in and out of the expanded view without touching chart options.
+          onZoomComplete: ({ chart }) => markZoomed(chart),
           onZoomStart: ({ chart, event }) => event.type !== 'wheel' || event.ctrlKey
             || chart.canvas.closest('.chart-card.expanded') != null,
         },
@@ -380,6 +410,7 @@ function baseOptions({ timeUnit = 'month', showLegend = false, yLabel = '' } = {
           // page (styles.css: touch-action pan-y), and without this each scroll
           // that started on a chart nudged its y-axis before the browser took
           // the gesture over. Mouse drags and the expanded view keep 'xy'.
+          onPanComplete: ({ chart }) => markZoomed(chart),
           onPanStart: ({ chart, event }) => { chart.$touchPan = event.pointerType === 'touch'; },
           mode: ({ chart }) =>
             chart.$touchPan && !chart.canvas.closest('.chart-card.expanded') ? 'x' : 'xy',
@@ -387,7 +418,7 @@ function baseOptions({ timeUnit = 'month', showLegend = false, yLabel = '' } = {
       },
     },
     scales: {
-      x: xScale(timeUnit),
+      x: xScale(),
       y: {
         grid: { color: GRID_COLOR },
         ticks: { color: TICK_COLOR },
@@ -417,10 +448,22 @@ function lineDefaults(color) {
     backgroundColor: color,
     pointRadius: 2,
     pointHoverRadius: 4,
-    tension: 0.3,
+    // Smooth, but never past a reading: plain tension drew dips and peaks
+    // between sparse points that were never measured.
+    cubicInterpolationMode: 'monotone',
     borderWidth: 2,
     fill: false,
   };
+}
+
+/** A noisy daily series drawn under its moving average: faint line, small dots. */
+function dailyDefaults(color) {
+  return { ...lineDefaults(`${color}55`), borderWidth: 1, pointRadius: 1.5 };
+}
+
+/** The moving average that carries the trend, drawn on top of its daily series. */
+function averageDefaults(color) {
+  return { ...lineDefaults(color), pointRadius: 0, borderWidth: 2.5, order: -1 };
 }
 
 /** Compute simple linear regression and return trendline points */
@@ -968,15 +1011,12 @@ async function rebuildCharts(initial = false) {
       {
         label: 'RHR',
         data: data.rhr.map(d => ({ x: d.date, y: d.rhr })),
-        ...lineDefaults(COLORS.red),
+        ...dailyDefaults(COLORS.red),
       },
       {
         label: '30-day MA',
         data: computeMA(data.rhr, 'rhr', 30),
-        ...lineDefaults(COLORS.yellow),
-        pointRadius: 0,
-        borderWidth: 2,
-        tension: 0.3,
+        ...averageDefaults(COLORS.red),
       },
     ], opts));
   })();
@@ -1003,15 +1043,12 @@ async function rebuildCharts(initial = false) {
       {
         label: 'HRV',
         data: data.hrv.map(d => ({ x: d.date, y: d.hrv })),
-        ...lineDefaults(COLORS.green),
+        ...dailyDefaults(COLORS.green),
       },
       {
         label: '30-day MA',
         data: computeMA(data.hrv, 'hrv', 30),
-        ...lineDefaults(COLORS.yellow),
-        pointRadius: 0,
-        borderWidth: 2,
-        tension: 0.3,
+        ...averageDefaults(COLORS.green),
       },
     ], opts));
   })();
@@ -1031,7 +1068,7 @@ async function rebuildCharts(initial = false) {
   (() => {
     const opts = baseOptions({ showLegend: true });
     opts.scales = {
-      x: xScale('month'),
+      x: xScale(),
       y: {
         position: 'left',
         grid: { color: GRID_COLOR },
@@ -1041,7 +1078,7 @@ async function rebuildCharts(initial = false) {
       y1: {
         position: 'right',
         grid: { drawOnChartArea: false },
-        ticks: { color: COLORS.green },
+        ticks: { color: COLORS.green, callback: paceTick },
         title: { display: true, text: 'min/mi', color: COLORS.green },
       },
     };
@@ -1105,7 +1142,7 @@ async function rebuildCharts(initial = false) {
     }
   }
   (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'miles' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'miles' });
     opts.scales.y1 = {
       position: 'right',
       beginAtZero: false,  // bar charts default value axes to 0, which flattens 37–48
@@ -1167,7 +1204,7 @@ async function rebuildCharts(initial = false) {
     stack: 'zones',
   }));
   pending.push(createChart('zoneMinutesChart', 'bar', zoneDatasets, (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'minutes' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'minutes' });
     opts.scales.x.stacked = true;
     opts.scales.y.stacked = true;
     return opts;
@@ -1190,12 +1227,13 @@ async function rebuildCharts(initial = false) {
 
   // 10d. Training Log — every run as a bubble (x=date, y=pace, size=distance, color=HR zone)
   (() => {
-    const opts = baseOptions({ showLegend: false, yLabel: 'min/mi' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'min/mi' });
+    opts.scales.y.ticks.callback = paceTick;
     opts.interaction = { mode: 'nearest', intersect: true };
     opts.plugins.tooltip.callbacks = {
       label: (ctx) => {
         const p = ctx.raw;
-        return `${p.x}: ${p.dist.toFixed(1)} mi · ${fmtPace(p.y)} · ${p.hr} bpm`;
+        return `${p.dist.toFixed(1)} mi · ${fmtPace(p.y)} · ${p.hr} bpm`;
       },
     };
     mergeAnnotations(opts, runningEventAnno);
@@ -1206,19 +1244,17 @@ async function rebuildCharts(initial = false) {
       return pct < 0.6 ? 0 : pct < 0.7 ? 1 : pct < 0.8 ? 2 : pct < 0.9 ? 3 : 4;
     };
     const runs = data.runs.all.filter(r => r.distMi > 0 && r.paceMinMi > 0);
-    const points = runs.map(r => ({
-      x: r.date, y: r.paceMinMi, dist: r.distMi, hr: r.avgHR,
-      r: Math.max(3, Math.min(20, 3 + Math.sqrt(r.distMi) * 3)),  // area ∝ distance
-    }));
-    pending.push(createChart('trainingLogChart', 'bubble', [
-      {
-        label: 'Runs',
-        data: points,
-        backgroundColor: runs.map(r => ZONE_C[zoneIdx(r.avgHR)]),
-        borderColor: 'rgba(255,255,255,0.18)',
-        borderWidth: 1,
-      },
-    ], opts));
+    // One dataset per zone, so the legend names the colors (and can filter them).
+    pending.push(createChart('trainingLogChart', 'bubble', ZONE_C.map((color, zone) => ({
+      label: `Z${zone + 1}`,
+      data: runs.filter(r => zoneIdx(r.avgHR) === zone).map(r => ({
+        x: r.date, y: r.paceMinMi, dist: r.distMi, hr: r.avgHR,
+        r: Math.max(3, Math.min(20, 3 + Math.sqrt(r.distMi) * 3)),  // area ∝ distance
+      })),
+      backgroundColor: color,
+      borderColor: 'rgba(255,255,255,0.18)',
+      borderWidth: 1,
+    })), opts));
   })();
 
   // 10e. Lactate Threshold — Garmin's detected LT heart rate (bpm, left axis) +
@@ -1227,7 +1263,7 @@ async function rebuildCharts(initial = false) {
     const lt = data.lactateThreshold || [];
     const opts = baseOptions({ showLegend: true });
     opts.scales = {
-      x: xScale('month'),
+      x: xScale(),
       y: {
         position: 'left',
         grid: { color: GRID_COLOR },
@@ -1237,7 +1273,7 @@ async function rebuildCharts(initial = false) {
       y1: {
         position: 'right',
         grid: { drawOnChartArea: false },
-        ticks: { color: COLORS.green },
+        ticks: { color: COLORS.green, callback: paceTick },
         title: { display: true, text: 'min/mi', color: COLORS.green },
       },
     };
@@ -1267,7 +1303,7 @@ async function rebuildCharts(initial = false) {
 
   // 11. Weekly Training Volume
   (() => {
-    const opts = baseOptions({ timeUnit: 'week', yLabel: 'sets' });
+    const opts = baseOptions({ yLabel: 'sets' });
     mergeAnnotations(opts, liftsEventAnno);
     pending.push(createChart('volumeChart', 'bar', [
       {
@@ -1345,8 +1381,12 @@ async function rebuildCharts(initial = false) {
       return { x: px > right - EDGE_PX ? 'end' : px < left + EDGE_PX ? 'start' : 'center', y: 'center' };
     };
     // No label for a star that's outside the visible range (a stub of it used to poke in).
+    // Nor on a grid card showing more than 3 lifts, where the labels pile up on
+    // each other: the star stays, and expanding or isolating a lift names it.
     const labelVisible = ({ chart }) => {
       if (!chart.scales?.x || !chart.chartArea) return true;
+      const shown = new Set(chart.data.datasets.filter((ds, i) => chart.isDatasetVisible(i)).map(groupOf));
+      if (shown.size > 3 && !chart.canvas.closest('.chart-card.expanded')) return false;
       const px = starX(chart);
       return px >= chart.chartArea.left && px <= chart.chartArea.right;
     };
@@ -1365,7 +1405,7 @@ async function rebuildCharts(initial = false) {
         yValue: top.y,
         radius: 8,
         backgroundColor: COLORS.yellow,
-        borderColor: '#0f1117',
+        borderColor: COLORS.yellow,  // a 'star' is strokes only, no fill
         borderWidth: 2,
         pointStyle: 'star',
       },
@@ -1444,7 +1484,7 @@ async function rebuildCharts(initial = false) {
     };
   }
   function liftOpts(yLabel, annotations) {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'month', yLabel });
+    const opts = baseOptions({ showLegend: true, yLabel });
     opts.interaction = { mode: 'nearest', intersect: false };
     opts.plugins.legend.labels.filter = legendFilterTrend;
     opts.plugins.tooltip.filter = (item) => !item.dataset.label?.startsWith('_');
@@ -1541,7 +1581,7 @@ async function rebuildCharts(initial = false) {
     { label: 'Dead Hang (s)', data: hangData, ...lineDefaults(COLORS.blue), yAxisID: 'y1' },
     { ...trendline('hang', hangData, FADED.blue), yAxisID: 'y1', group: 'Dead Hang (s)' },
   ], (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'month' });
+    const opts = baseOptions({ showLegend: true });
     opts.interaction = { mode: 'nearest', intersect: false };
     opts.plugins.legend.labels.filter = legendFilterTrend;
     opts.plugins.tooltip.callbacks = {
@@ -1552,7 +1592,7 @@ async function rebuildCharts(initial = false) {
     opts.plugins.zoom.zoom.mode = 'x';
     opts.plugins.zoom.pan.mode = 'x';
     opts.scales = {
-      x: xScale('month'),
+      x: xScale(),
       y: { position: 'left', grid: { color: GRID_COLOR }, ticks: { color: TICK_COLOR }, title: { display: true, text: 'reps', color: TICK_COLOR } },
       // Dead-hang seconds is the only y1 series — color it blue to match the line.
       y1: { position: 'right', grid: { drawOnChartArea: false }, ticks: { color: COLORS.blue }, title: { display: true, text: 'seconds', color: COLORS.blue } },
@@ -1608,7 +1648,7 @@ async function rebuildCharts(initial = false) {
 
   // 18. Sleep — stage hours stacked (deep + REM + light ≈ total sleep)
   (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'hours' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'hours' });
     opts.scales.x.stacked = true;
     opts.scales.y.stacked = true;
     mergeAnnotations(opts, { goal: goalLineAnnotation(7, 'goal 7h', COLORS.cyan) });
@@ -1626,19 +1666,19 @@ async function rebuildCharts(initial = false) {
 
   // 19. Sleep Score (0–100) + 30-day MA
   (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'month', yLabel: 'score' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'score' });
     opts.scales.y.min = 0;
     opts.scales.y.max = 100;
     const scored = data.sleep.filter(d => d.score != null);
     pending.push(createChart('sleepScoreChart', 'line', [
-      { label: 'Sleep Score', data: scored.map(d => ({ x: d.date, y: d.score })), ...lineDefaults(COLORS.purple) },
-      { label: '30-day MA', data: computeMA(scored, 'score', 30), ...lineDefaults(COLORS.yellow), pointRadius: 0 },
+      { label: 'Sleep Score', data: scored.map(d => ({ x: d.date, y: d.score })), ...dailyDefaults(COLORS.purple) },
+      { label: '30-day MA', data: computeMA(scored, 'score', 30), ...averageDefaults(COLORS.purple) },
     ], opts));
   })();
 
   // 20. Daily Steps (bar) + adaptive goal (line)
   (() => {
-    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'steps' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'steps' });
     pending.push(createChart('stepsChart', 'bar', [
       {
         label: 'Steps',
@@ -1659,14 +1699,14 @@ async function rebuildCharts(initial = false) {
     opts.scales.y.min = 0;
     opts.scales.y.max = 100;
     pending.push(createChart('stressChart', 'line', [
-      { label: 'Stress', data: data.stress.map(d => ({ x: d.date, y: d.stress })), ...lineDefaults(COLORS.orange) },
-      { label: '30-day MA', data: computeMA(data.stress, 'stress', 30), ...lineDefaults(COLORS.yellow), pointRadius: 0 },
+      { label: 'Stress', data: data.stress.map(d => ({ x: d.date, y: d.stress })), ...dailyDefaults(COLORS.orange) },
+      { label: '30-day MA', data: computeMA(data.stress, 'stress', 30), ...averageDefaults(COLORS.orange) },
     ], opts));
   })();
 
   // 22. Body Battery — daily low→high range as a floating bar
   (() => {
-    const opts = baseOptions({ showLegend: false, timeUnit: 'week', yLabel: 'energy' });
+    const opts = baseOptions({ showLegend: false, yLabel: 'energy' });
     opts.scales.y.min = 0;
     opts.scales.y.max = 100;
     opts.plugins.tooltip.callbacks = {
@@ -1685,12 +1725,13 @@ async function rebuildCharts(initial = false) {
   // Only logged days have points, so unlogged stretches are gaps, not zeros.
   (() => {
     const rows = data.nutrition ?? [];
-    const opts = baseOptions({ showLegend: true, timeUnit: 'week', yLabel: 'kcal' });
+    const opts = baseOptions({ showLegend: true, yLabel: 'kcal' });
     opts.scales.y1 = {
       position: 'right',
       beginAtZero: true,
       grid: { drawOnChartArea: false },
-      title: { display: true, text: 'grams' },
+      ticks: { color: TICK_COLOR },
+      title: { display: true, text: 'grams', color: TICK_COLOR },
     };
     opts.plugins.zoom.zoom.mode = 'x';
     opts.plugins.zoom.pan.mode = 'x';
@@ -1699,8 +1740,8 @@ async function rebuildCharts(initial = false) {
     const macro = (label, key, color) => ({
       label, type: 'line', yAxisID: 'y1', order: -1,
       data: rows.filter(d => d[key] != null).map(d => ({ x: d.date, y: d[key] })),
-      ...lineDefaults(color), pointRadius: 2, borderWidth: 1.5,
-      tension: 0,  // a smoothed line overshoots across the long unlogged gaps
+      ...lineDefaults(color), borderWidth: 1.5,
+      spanGaps: 3 * 86400000,  // break the line where the diary wasn't kept
     });
     pending.push(createChart('nutritionChart', 'bar', [
       {
@@ -1722,7 +1763,7 @@ async function rebuildCharts(initial = false) {
         entry.chart.data.datasets = entry.datasets;
         entry.chart.options.animation = initial ? ANIMATION : false;
         entry.chart.update();
-        entry.chart.canvas.closest('.chart-card')?.classList.remove('loading');
+        entry.chart.canvas.closest('.chart-card')?.classList.remove('loading', 'zoomed');
         allCharts.push(entry.chart);
         // Double-click resets zoom. Bind once per canvas (canvases outlive the
         // charts across rebuilds) and look up the live chart at click time, so
@@ -1737,10 +1778,12 @@ async function rebuildCharts(initial = false) {
             if (l?.options.display && e.offsetX >= l.left && e.offsetX <= l.right
                 && e.offsetY >= l.top && e.offsetY <= l.bottom) return;
             c?.resetZoom();
+            if (c) markZoomed(c);
           });
         }
       }
       applyChartMetadata(data);
+      updateSyncNotice(data);
       renderOverview(data);
     } finally {
       _refreshing = false;
@@ -1776,7 +1819,7 @@ function goalGap(latest, goal, { unit = '', decimals = 1, lowerIsBetter = false 
   if (goal == null || latest == null) return '';
   const gap = lowerIsBetter ? latest - goal : goal - latest;
   if (gap <= 0) return '✓ at goal';
-  return `${gap.toFixed(decimals)}${unit ? ' ' + unit : ''} to goal`;
+  return `${gap.toFixed(decimals)}${unit && unit !== '%' ? ' ' : ''}${unit} to goal`;
 }
 
 /** Body-fat goal gap, measured from the latest DEXA scan and labelled with its
@@ -1812,7 +1855,8 @@ function applyChartMetadata(data) {
   const torso = lastWithAny(['stomach', 'waist', 'chest', 'hips', 'neck']);
   if (torso) setChartMeta('measurementsChart', torso.stomach != null ? `${torso.stomach} in stomach` : '', torso.date);
   const limb = lastWithAny(['right_bicep', 'right_forearm', 'right_quad', 'right_calf']);
-  if (limb) setChartMeta('limbChart', limb.right_bicep != null ? `${limb.right_bicep} in bicep` : '', limb.date);
+  if (limb) setChartMeta('limbChart', [['right_bicep', 'bicep'], ['right_forearm', 'forearm'], ['right_quad', 'quad'], ['right_calf', 'calf']]
+    .filter(([k]) => limb[k] != null).map(([k, name]) => `${limb[k]} in ${name}`)[0], limb.date);
 
   const rhr = latestRow(data.rhr, 'rhr');
   if (rhr) setChartMeta('rhrChart', `${rhr.rhr} bpm`, rhr.date,
@@ -2167,7 +2211,16 @@ function wireChartExpand() {
     close.setAttribute('aria-label', `Close expanded ${title}`);
     close.textContent = '✕';
     close.addEventListener('click', closeExpanded);
-    card.append(expand, close);
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'reset-zoom';
+    reset.textContent = 'Reset zoom';
+    reset.addEventListener('click', () => {
+      const chart = Chart.getChart(canvas);
+      chart?.resetZoom();
+      if (chart) markZoomed(chart);
+    });
+    card.append(expand, close, reset);
   }
   if (!wireChartExpand._escBound) {
     wireChartExpand._escBound = true;
@@ -2202,6 +2255,7 @@ function wireRangePresets() {
     for (const chart of allCharts) {
       // resetZoom reverts scale options to construction values — reset first, then apply new min
       chart.resetZoom('none');
+      markZoomed(chart);
       if (currentMin == null) delete chart.options.scales.x.min;
       else chart.options.scales.x.min = currentMin;
       chart.options.scales.x.max = currentMax;

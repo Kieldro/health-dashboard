@@ -6,7 +6,7 @@
   <title>Health Dashboard</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <!-- styles.css is served no-store, so edits propagate without cache-busting; this ?v just flushed the last max-age-cached copy -->
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" integrity="sha384-vsrfeLOOY6KuIYKDlmVH5UiBmgIdB1oEf7p01YgWHuqmOHfZr374+odEv96n9tNC" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js" integrity="sha384-cVMg8E3QFwTvGCDuK+ET4PD341jF3W8nO1auiXfuZNQkzbUUiBGLsIQUE+b1mxws" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js" integrity="sha384-Cs3dgUx6+jDxxuqHvVH8Onpyj2LF1gKZurLDlhqzuJmUqVYMJ0THTWpxK5Z086Zm" crossorigin="anonymous"></script>
@@ -44,6 +44,7 @@
     </div>
   </div>
   <p class="range-caption" id="rangeCaption"></p>
+  <p class="sync-notice" id="syncNotice" role="status" hidden></p>
   <main>
     <section id="page-overview" class="page active" aria-label="Overview">
       <div class="kpi-grid" id="overviewGrid"></div>
