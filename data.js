@@ -18,13 +18,13 @@ export async function loadAllData() {
     '/api/weight', '/api/bodyfat', '/api/dexa', '/api/measurements',
     '/api/rhr', '/api/hrv', '/api/activities', '/api/vo2max',
     '/api/workout-volume', '/api/lift-progression', '/api/workout-sets',
-    '/api/hr-recovery', '/api/zone-minutes',
+    '/api/hr-recovery', '/api/zone-minutes', '/api/pace-at-hr',
     '/api/sleep', '/api/steps', '/api/stress', '/api/body-battery',
     '/api/lactate-threshold', '/api/nutrition',
   ];
   const results = await Promise.allSettled(endpoints.map(fetchJSON));
   const failed = [];
-  const [weight, bodyfat, dexa, measurements, rhr, hrv, activities, vo2max, workoutVolume, liftProgression, workoutSets, hrRecovery, zoneMinutes, sleep, steps, stress, bodyBattery, lactateThreshold, nutrition] = results.map((r, i) => {
+  const [weight, bodyfat, dexa, measurements, rhr, hrv, activities, vo2max, workoutVolume, liftProgression, workoutSets, hrRecovery, zoneMinutes, paceAtHr, sleep, steps, stress, bodyBattery, lactateThreshold, nutrition] = results.map((r, i) => {
     if (r.status === 'fulfilled') {
       lastGood.set(endpoints[i], r.value);
       return r.value;
@@ -52,6 +52,7 @@ export async function loadAllData() {
     workoutSets: processWorkoutSets(workoutSets),
     hrRecovery,
     zoneMinutes,
+    paceAtHr,          // [{date, pace, minutes, hr, temp_f, dew_point_f}], one row per run, from serve.py
     sleep: processSleep(sleep),
     steps,
     stress,
@@ -143,7 +144,9 @@ function processRuns(activities) {
         distMi: Math.round(distMi * 100) / 100,
         durationMin: Math.round(durationMin * 10) / 10,
         paceMinMi: Math.round(paceMinMi * 100) / 100,
-        avgHR: a.avg_hr,
+        // Whole bpm: a few rows carry a fractional average, which every label
+        // and tooltip printed in full.
+        avgHR: Math.round(a.avg_hr),
         maxHR: a.max_hr,
         speedMph,
         ef: Math.round(ef * 10000) / 10000,

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -219,11 +220,19 @@ MAX_SAMPLE_GAP_S = 10
 STREAMS_DIR = os.path.join(MASTER_DIR, "strava_streams")
 STRAVA_ACTIVITIES = os.path.join(MASTER_DIR, "strava_activities.json")
 GARMIN_ACTIVITIES = os.path.join(MASTER_DIR, "activities.json")
+# Outdoor temperature per run, written by the sync's run_weather step: one row
+# per outdoor run, keyed by Garmin activity id. Optional: without it every
+# run's temperature is null.
+RUN_WEATHER = os.path.join(MASTER_DIR, "run_weather.json")
+# A run's Strava and Garmin records start within a second of each other, and
+# two separate runs never start this close together.
+WEATHER_MATCH_S = 180
 # Metadata a stream file may carry itself (takes precedence over the masters).
 STREAM_DATE_KEYS = ("start_date_local", "start_time_local", "startTimeLocal", "start_time", "date")
 STREAM_SPORT_KEYS = ("sport_type", "sport", "activity_type", "activityType")
 _zone_cache = {"sig": None, "data": None}
-_zone_cache_lock = threading.Lock()
+_pace_cache = {"sig": None, "data": None}
+_stream_cache_lock = threading.Lock()
 
 
 def _iso_day(value):
@@ -248,24 +257,26 @@ def _is_run(sport):
 
 
 def _activity_index():
-    """{activity id: (local date, sport label)} from the Strava and Garmin
-    activity masters, so a stream file named after either kind of id can be
-    dated and classified."""
+    """{activity id: (local date, sport label, local start)} from the Strava
+    and Garmin activity masters, so a stream file named after either kind of
+    id can be dated and classified."""
     index = {}
     garmin = _load_json(GARMIN_ACTIVITIES, [])
     for a in garmin if isinstance(garmin, list) else []:
         if isinstance(a, dict) and a.get("activityId") is not None:
-            index[str(a["activityId"])] = (_iso_day(a.get("startTimeLocal")), a.get("activityType"))
+            index[str(a["activityId"])] = (_iso_day(a.get("startTimeLocal")), a.get("activityType"),
+                                           a.get("startTimeLocal"))
     strava = _load_json(STRAVA_ACTIVITIES, [])
     for a in strava if isinstance(strava, list) else []:
         if isinstance(a, dict) and a.get("id") is not None:
             index[str(a["id"])] = (_iso_day(a.get("start_date_local")),
-                                   a.get("sport_type") or a.get("type"))
+                                   a.get("sport_type") or a.get("type"), a.get("start_date_local"))
     return index
 
 
-def _zone_signature():
-    """Fingerprint of every /api/zone-minutes input. A directory's own mtime
+def _streams_signature(*also):
+    """Fingerprint of every stream-derived endpoint's input (plus the `also`
+    files one endpoint reads on top). A directory's own mtime
     only moves when entries are added/removed/renamed, so stat each stream
     file too (~150 stats) to catch one being rewritten in place."""
     def stat(path):
@@ -280,7 +291,67 @@ def _zone_signature():
             if e.name.endswith(".json"):
                 st = e.stat()
                 streams.append((e.name, st.st_mtime_ns, st.st_size))
-    return (stat(STRAVA_ACTIVITIES), stat(GARMIN_ACTIVITIES), tuple(sorted(streams)))
+    return (stat(STRAVA_ACTIVITIES), stat(GARMIN_ACTIVITIES), tuple(sorted(streams)),
+            *map(stat, also))
+
+
+def _streams_cached(cache, compute, *also):
+    """compute(stream file names), redone only when an input file changed
+    (the streams, the activity masters, or one of the `also` paths)."""
+    if not os.path.isdir(STREAMS_DIR):
+        return []
+    with _stream_cache_lock:  # also keeps concurrent requests from each rebuilding
+        sig = _streams_signature(*also)
+        if cache["data"] is None or cache["sig"] != sig:
+            cache["data"] = compute([name for name, _, _ in sig[2]])
+            cache["sig"] = sig
+        return cache["data"]
+
+
+def _stream_meta(fname, stream, index):
+    """(local date, sport label, local start) of a stream: from the file
+    itself if it carries them, else from the activity masters by id
+    ("123.json", or "<prefix>_123.json")."""
+    stem = fname[:-5]
+    meta = index.get(stem) or index.get(stem.rsplit("_", 1)[-1]) or (None, None, None)
+    date = next((d for d in (_iso_day(stream.get(k)) for k in STREAM_DATE_KEYS) if d), meta[0])
+    sport = next((stream[k] for k in STREAM_SPORT_KEYS if stream.get(k)), meta[1])
+    start = next((stream[k] for k in STREAM_DATE_KEYS if _wall_clock(stream.get(k))), meta[2])
+    return date, sport, start
+
+
+def _wall_clock(value):
+    """Naive datetime from a local 'YYYY-MM-DD HH:MM:SS' / ISO timestamp, else
+    None. Any offset suffix is ignored: Strava stamps local time as +00:00."""
+    try:
+        return datetime.strptime(value[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _run_weather():
+    """RUN_WEATHER as ({Garmin activity id: row}, [(start, row)]); both empty
+    when the file is missing or unreadable."""
+    rows = _load_json(RUN_WEATHER, [])
+    rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    starts = ((_wall_clock(r.get("start_time")), r) for r in rows)
+    return {str(r.get("activity_id")): r for r in rows}, [(t, r) for t, r in starts if t]
+
+
+def _weather_of(fname, start, weather):
+    """A run's weather row, {} if it has none. A stream named after a Garmin
+    activity ("garmin-123.json") is matched by id; one named after a Strava id
+    by start time, since the weather file only knows Garmin's ids. Either way
+    two runs on one day each get their own row."""
+    by_id, by_start = weather
+    garmin_id = fname[:-5].partition("garmin-")[2]
+    if garmin_id in by_id:
+        return by_id[garmin_id]
+    t = _wall_clock(start)
+    if t is None or not by_start:
+        return {}
+    gap, row = min(((abs((s - t).total_seconds()), r) for s, r in by_start), key=lambda g: g[0])
+    return row if gap <= WEATHER_MATCH_S else {}
 
 
 def _compute_zone_minutes(stream_files):
@@ -294,12 +365,7 @@ def _compute_zone_minutes(stream_files):
         hr = stream.get("heartrate") or []
         if not hr:
             continue
-        # Date and sport: from the file itself if it carries them, else from
-        # the activity masters by id ("123.json", or "<prefix>_123.json").
-        stem = fname[:-5]
-        meta = index.get(stem) or index.get(stem.rsplit("_", 1)[-1]) or (None, None)
-        date = next((d for d in (_iso_day(stream.get(k)) for k in STREAM_DATE_KEYS) if d), meta[0])
-        sport = next((stream[k] for k in STREAM_SPORT_KEYS if stream.get(k)), meta[1])
+        date, sport, _ = _stream_meta(fname, stream, index)
         # This feeds the Running page, so known non-runs (skate/swim/walk/ride,
         # ~8% of all minutes) are left out. An activity with no sport label is
         # kept; one with no date can't be placed in a week.
@@ -339,14 +405,122 @@ def _compute_zone_minutes(stream_files):
 
 def api_zone_minutes():
     """Bin per-sample HR from the run streams into Z1-Z5 minutes per week."""
-    if not os.path.isdir(STREAMS_DIR):
+    return _streams_cached(_zone_cache, _compute_zone_minutes)
+
+
+# Pace at a fixed heart rate: how fast an easy effort is, read from the steady
+# minutes of every run instead of from whole-run averages (which mix in warm-up,
+# hills, stops and whatever HR the day's workout called for).
+PACE_HR_TARGET = 140          # bpm the pace is quoted at
+PACE_HR_BAND = (130, 150)     # blocks this close to it are scaled, others dropped
+PACE_WARMUP_S = 360           # HR is still catching up with the effort
+PACE_BLOCK_S = 60
+PACE_SPEED_RANGE = (1.9, 5.5)  # m/s: slower is walking, faster is a GPS jump
+PACE_SPEED_DRIFT = 0.12       # max speed change against the block before
+PACE_HR_SPREAD = 8            # max bpm range inside a block
+PACE_MIN_BLOCKS = 5           # fewer in-band steady minutes: run left out
+PACE_MIN_SAMPLES = 300
+
+
+def _resample_1s(t, values, start, n):
+    """`values` on a 1 s grid of n seconds from `start`: linear between the
+    real samples (nulls skipped), held flat past either end. The second list
+    flags the seconds inside a hole longer than MAX_SAMPLE_GAP_S: a pause or a
+    sensor dropout interpolates to a perfectly steady line nobody recorded.
+    None when fewer than two real samples."""
+    pts = []
+    for a, v in zip(t, values):
+        if isinstance(v, (int, float)) and (not pts or a > pts[-1][0]):
+            pts.append((a, v))
+    if len(pts) < 2:
+        return None
+    grid, hole, j, last = [], [], 0, len(pts) - 1
+    for i in range(n):
+        x = start + i
+        while j < last and pts[j + 1][0] <= x:
+            j += 1
+        xa, ya = pts[j]
+        if x <= xa or j == last:
+            grid.append(ya)
+            hole.append(abs(x - xa) > MAX_SAMPLE_GAP_S)
+        else:
+            xb, yb = pts[j + 1]
+            grid.append(ya + (yb - ya) * (x - xa) / (xb - xa))
+            hole.append(xb - xa > MAX_SAMPLE_GAP_S)
+    return grid, hole
+
+
+def _steady_blocks(stream):
+    """[(mean HR, speed in m/s)] for each steady minute of a stream: running
+    speed, about the same speed as the minute before, HR barely moving."""
+    hr = stream.get("heartrate") or []
+    dist = stream.get("distance") or []
+    n = len(hr)
+    if n < PACE_MIN_SAMPLES or len(dist) != n:
         return []
-    with _zone_cache_lock:  # also keeps concurrent requests from each rebuilding
-        sig = _zone_signature()
-        if _zone_cache["data"] is None or _zone_cache["sig"] != sig:
-            _zone_cache["data"] = _compute_zone_minutes([name for name, _, _ in sig[2]])
-            _zone_cache["sig"] = sig
-        return _zone_cache["data"]
+    t = stream.get("time")
+    if not (isinstance(t, list) and len(t) == n
+            and all(isinstance(x, (int, float)) for x in t)):
+        t = range(n)  # no usable clock: 1 s per sample
+    if sum(isinstance(h, (int, float)) for h in hr) < PACE_MIN_SAMPLES:
+        return []
+    seconds = int(t[-1] - t[0]) + 1
+    h = _resample_1s(t, hr, t[0], seconds)
+    d = _resample_1s(t, dist, t[0], seconds)
+    if not h or not d:
+        return []
+    (h, h_hole), (d, d_hole) = h, d
+    w, (v_min, v_max) = PACE_BLOCK_S, PACE_SPEED_RANGE
+    blocks = []
+    for a in range(PACE_WARMUP_S, seconds - w, w):
+        if any(h_hole[a:a + w]) or any(d_hole[a - w:a + w + 1]):
+            continue
+        v = (d[a + w] - d[a]) / w
+        before = (d[a] - d[a - w]) / w
+        beats = h[a:a + w]
+        if (v_min <= v <= v_max and before >= v_min
+                and abs(v - before) / v <= PACE_SPEED_DRIFT
+                and max(beats) - min(beats) <= PACE_HR_SPREAD):
+            blocks.append((sum(beats) / w, v))
+    return blocks
+
+
+def _compute_pace_at_hr(stream_files):
+    index = _activity_index()
+    weather = _run_weather()
+    rows = []
+    for fname in stream_files:  # sorted, so same-day runs keep a stable order
+        stream = _load_json(os.path.join(STREAMS_DIR, fname), None)
+        if not isinstance(stream, dict):
+            continue  # already logged by zone-minutes
+        date, sport, start = _stream_meta(fname, stream, index)
+        if not date or _is_run(sport) is False:
+            continue
+        lo, hi = PACE_HR_BAND
+        blocks = [(h, v) for h, v in _steady_blocks(stream) if lo <= h <= hi]
+        if len(blocks) < PACE_MIN_BLOCKS:
+            continue
+        # Speed at a given effort is close to proportional to HR this near the
+        # target, so each block is scaled to it; the median shrugs off the odd
+        # downhill or GPS-drift minute.
+        speed = statistics.median(v * PACE_HR_TARGET / h for h, v in blocks)
+        w = _weather_of(fname, start, weather)
+        rows.append({
+            "date": date,
+            "pace": round(26.8224 / speed, 2),  # m/s to min/mi
+            "minutes": len(blocks),
+            "hr": round(sum(h for h, _ in blocks) / len(blocks), 1),
+            # Outdoor air at the run's midpoint; null for a treadmill, a run
+            # away from home, or one the sync has no weather for yet.
+            **{k: w.get(k) for k in ("temp_f", "dew_point_f")},
+        })
+    rows.sort(key=lambda r: r["date"])
+    return rows
+
+
+def api_pace_at_hr():
+    """Pace at PACE_HR_TARGET bpm per run, from its steady in-band minutes."""
+    return _streams_cached(_pace_cache, _compute_pace_at_hr, RUN_WEATHER)
 
 
 def api_hr_recovery():
@@ -795,6 +969,7 @@ API_ROUTES = {
     "/api/lift-progression": api_lift_progression,
     "/api/workout-sets": api_workout_sets,
     "/api/zone-minutes": api_zone_minutes,
+    "/api/pace-at-hr": api_pace_at_hr,
     "/api/hr-recovery": api_hr_recovery,
     "/api/lactate-threshold": api_lactate_threshold,
     "/api/sleep": api_sleep,

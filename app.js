@@ -540,6 +540,24 @@ function computeMA(data, key, days) {
   });
 }
 
+const PACE_TREND_DAYS = 28;  // window of the Pace at 140 bpm trend line
+
+/** Trailing median over the last `days` calendar days (computeMA's window;
+ *  rows date-ascending). Rows sharing a date share one value, so a second run
+ *  that day doesn't put a step in the line. */
+function computeMedian(data, key, days) {
+  const nums = data.map(d => dayNum(d.date));
+  let start = 0;
+  let end = 0;
+  return data.map((d, i) => {
+    while (nums[i] - nums[start] >= days) start++;
+    while (end < data.length && nums[end] <= nums[i]) end++;
+    const vals = data.slice(start, end).map(s => s[key]).sort((a, b) => a - b);
+    const mid = vals.length >> 1;
+    return { x: d.date, y: vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2 };
+  });
+}
+
 // ── Legend toggles ──────────────────────────────────────────────────────
 // Click a legend item to hide/show that series; double-click shows only it
 // (double-click it again: show all). Remembered per chart in localStorage, so
@@ -1049,6 +1067,66 @@ async function rebuildCharts(initial = false) {
         label: '30-day MA',
         data: computeMA(data.hrv, 'hrv', 30),
         ...averageDefaults(COLORS.green),
+      },
+    ], opts));
+  })();
+
+  // 5b. Pace at 140 bpm: one faint dot per run (serve.py reads it off the
+  //     run's steady minutes near 140) under the 28-day median that carries
+  //     the trend. Pace axis is flipped so that fitter reads as up. Each
+  //     run's outdoor temperature rides faintly on the right axis (hotter is
+  //     up): heat slows the pace at a given heart rate, so a slow summer dot
+  //     is not lost fitness.
+  (() => {
+    const opts = baseOptions({ showLegend: true, yLabel: 'min/mi (up = faster)' });
+    opts.scales.y.reverse = true;
+    opts.scales.y.ticks.callback = paceTick;
+    opts.scales.y1 = {
+      position: 'right',
+      display: 'auto',  // the axis leaves with its series when the legend hides it
+      grid: { drawOnChartArea: false },
+      ticks: { color: COLORS.orange },
+      title: { display: true, text: '°F', color: COLORS.orange },
+    };
+    // Dual y-axes: y-zoom is ambiguous, restrict to x.
+    opts.plugins.zoom.zoom.mode = 'x';
+    opts.plugins.zoom.pan.mode = 'x';
+    const degF = (v) => `${Math.round(v)}°F`;
+    opts.plugins.tooltip.callbacks = {
+      label: (ctx) => {
+        const r = ctx.raw;
+        if (ctx.dataset.yAxisID === 'y1') return degF(r.y) + (r.dew == null ? '' : `, dew point ${degF(r.dew)}`);
+        return r.minutes == null
+          ? `${ctx.dataset.label}: ${fmtPace(ctx.parsed.y)}`
+          : `${fmtPace(ctx.parsed.y)} · ${r.minutes} steady min · avg ${Math.round(r.hr)} bpm`;
+      },
+    };
+    mergeAnnotations(opts, runningEventAnno);
+    pending.push(createChart('paceAtHrChart', 'line', [
+      {
+        label: 'Run',
+        data: data.paceAtHr.map(d => ({ x: d.date, y: d.pace, minutes: d.minutes, hr: d.hr })),
+        ...dailyDefaults(COLORS.green),
+        showLine: false,
+        pointRadius: 2.5,  // no line to carry the eye, so the dots are larger
+      },
+      {
+        label: `${PACE_TREND_DAYS}-day median`,
+        data: computeMedian(data.paceAtHr, 'pace', PACE_TREND_DAYS),
+        ...averageDefaults(COLORS.green),
+      },
+      {
+        // One point per run, null (a gap) where the run has no temperature:
+        // treadmill, away from home, or not fetched yet.
+        label: 'Temperature',
+        data: data.paceAtHr.map(d => ({ x: d.date, y: d.temp_f, dew: d.dew_point_f })),
+        ...dailyDefaults(COLORS.orange),
+        // Dots only: joined up, day-to-day swings of 20°F drew a zigzag
+        // that buried the pace line at phone width.
+        showLine: false,
+        pointRadius: 2,
+        yAxisID: 'y1',
+        order: 1,  // drawn under the pace series
       },
     ], opts));
   })();
@@ -1869,6 +1947,9 @@ function applyChartMetadata(data) {
   const vo2 = latestRow(data.vo2max, 'vo2max');
   if (vo2) setChartMeta('vo2maxChart', `${vo2.vo2max}`, vo2.date,
     goalGap(vo2.vo2max, GOALS.vo2max, { decimals: 1 }));
+
+  const paceTrend = computeMedian(data.paceAtHr || [], 'pace', PACE_TREND_DAYS).at(-1);
+  if (paceTrend) setChartMeta('paceAtHrChart', `${fmtPace(paceTrend.y)} · ${PACE_TREND_DAYS}-day median`, paceTrend.x);
 
   const lastRun = data.runs?.all?.at(-1);
   if (lastRun) {
